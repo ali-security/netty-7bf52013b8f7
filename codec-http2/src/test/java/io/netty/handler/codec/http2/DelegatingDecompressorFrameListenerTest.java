@@ -26,6 +26,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 
@@ -44,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -87,7 +91,10 @@ public class DelegatingDecompressorFrameListenerTest {
 
     @AfterEach
     public void tearDown() {
-        closeStream();
+        Http2Stream stream = connection.stream(STREAM_ID);
+        if (stream != null) {
+            stream.close();
+        }
         channel.finishAndReleaseAll();
     }
 
@@ -96,9 +103,9 @@ public class DelegatingDecompressorFrameListenerTest {
         ByteBuf data = snappyFramed("abc", "def");
         try {
             assertEquals(0, decompressorListener.onDataRead(ctx, STREAM_ID, data, 0, true));
-            // Every decompressed chunk is delivered on its own, the end of the stream is signalled with the last one.
-            verify(listener, times(1)).onDataRead(eq(ctx), eq(STREAM_ID), any(ByteBuf.class), eq(0), eq(false));
-            verify(listener, times(1)).onDataRead(eq(ctx), eq(STREAM_ID), any(ByteBuf.class), eq(0), eq(true));
+            // Every decompressed chunk is delivered on its own, the end of the stream is signalled afterwards.
+            verify(listener, times(2)).onDataRead(eq(ctx), eq(STREAM_ID), any(ByteBuf.class), eq(0), eq(false));
+            verify(listener).onDataRead(eq(ctx), eq(STREAM_ID), any(ByteBuf.class), eq(0), eq(true));
             assertEquals(1, data.refCnt());
         } finally {
             data.release();
@@ -138,6 +145,68 @@ public class DelegatingDecompressorFrameListenerTest {
         }
     }
 
+    /**
+     * Regression test for CVE-2025-58057. A small, highly compressed DATA frame must not be fully inflated and
+     * buffered before it is handed to the listener: each decompressed chunk has to be delivered (and released)
+     * before the next one is produced.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 10 })
+    public void decompressedDataIsStreamedToListenerInsteadOfBuffered(final int padding) throws Exception {
+        final List<Integer> liveBuffersAtDelivery = new ArrayList<Integer>();
+        final ByteBuf received = Unpooled.buffer();
+        final boolean[] endOfStreamSeen = new boolean[1];
+        when(listener.onDataRead(any(ChannelHandlerContext.class), anyInt(), any(ByteBuf.class), anyInt(),
+                anyBoolean())).thenAnswer(new Answer<Integer>() {
+            @Override
+            public Integer answer(InvocationOnMock invocation) {
+                ByteBuf data = (ByteBuf) invocation.getArguments()[2];
+                int processed = data.readableBytes() + (Integer) invocation.getArguments()[3];
+                if (data.isReadable()) {
+                    liveBuffersAtDelivery.add(allocator.liveBuffers());
+                    received.writeBytes(data);
+                }
+                if ((Boolean) invocation.getArguments()[4]) {
+                    endOfStreamSeen[0] = true;
+                }
+                return processed;
+            }
+        });
+        try {
+            ByteBuf compressed = snappyCompress(new byte[CHUNKS * CHUNK_SIZE]);
+            final int compressedBytes = compressed.readableBytes();
+            assertTrue(compressedBytes < CHUNK_SIZE, "payload must be highly compressed: " + compressedBytes);
+
+            int returned;
+            try {
+                returned = decompressorListener.onDataRead(ctx, STREAM_ID, compressed, padding, true);
+            } finally {
+                compressed.release();
+            }
+
+            assertEquals(CHUNKS, liveBuffersAtDelivery.size());
+            for (int live : liveBuffersAtDelivery) {
+                // Only the chunk currently handed to the listener may be alive. Before the fix every chunk of the
+                // frame was decompressed into the EmbeddedChannel's inbound queue before the first one was delivered.
+                assertEquals(1, live, "decompressed buffers alive at delivery: " + liveBuffersAtDelivery);
+            }
+            assertEquals(0, allocator.liveBuffers());
+            assertEquals(CHUNKS * CHUNK_SIZE, received.readableBytes());
+            assertTrue(endOfStreamSeen[0]);
+
+            // All compressed bytes (including padding) must be returned to the flow controller exactly once.
+            ArgumentCaptor<Integer> consumed = ArgumentCaptor.forClass(Integer.class);
+            verify(flowController, atLeastOnce()).consumeBytes(eq(connection.stream(STREAM_ID)), consumed.capture());
+            int totalConsumed = returned;
+            for (int bytes : consumed.getAllValues()) {
+                totalConsumed += bytes;
+            }
+            assertEquals(compressedBytes + padding, totalConsumed);
+        } finally {
+            received.release();
+        }
+    }
+
     @Test
     public void decompressedBufferIsReleasedWhenListenerThrows() throws Exception {
         final Http2Exception failure = streamError(STREAM_ID, Http2Error.INTERNAL_ERROR, "boom");
@@ -166,17 +235,8 @@ public class DelegatingDecompressorFrameListenerTest {
             compressed.release();
         }
         assertFalse(allocator.allocated.isEmpty());
-        // Chunks that were not yet read from the decompressor are released once the stream is removed.
-        closeStream();
-        // Neither the chunk handed to the failing listener nor the look-ahead chunk may be retained.
+        // Neither the chunk handed to the failing listener nor any chunk decompressed afterwards may be retained.
         assertEquals(0, allocator.liveBuffers());
-    }
-
-    private void closeStream() {
-        Http2Stream stream = connection.stream(STREAM_ID);
-        if (stream != null) {
-            stream.close();
-        }
     }
 
     private static ByteBuf snappyCompress(byte[] data) {
